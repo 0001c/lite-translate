@@ -1,0 +1,24 @@
+# Runtime config containing API keys (auto-generated on first launch)
+config.json
+
+# Runtime data (SQLite cache, TTS audio cache, helper scripts)
+data/
+
+# Python virtual environment & bytecode
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Local logs & temporary files
+*.log
+probe_*.log
+*.tmp
+
+# Local agent / IDE workspace state
+.workbuddy/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

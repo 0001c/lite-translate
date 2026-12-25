@@ -1,0 +1,3 @@
+# Core runtime uses 100% Python standard library (zero extra memory overhead).
+# Pillow is lazy-loaded ONLY when Screenshot OCR is triggered.
+Pillow>=10.0.0
