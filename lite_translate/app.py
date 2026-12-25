@@ -200,7 +200,10 @@ class LiteTranslateApp:
 
         elif action == "translate_done":
             if payload.get("seq") == self._req_seq:
-                self.popup.show_result(payload["result"])
+                res = payload["result"]
+                self.popup.show_result(res)
+                if res.word_entry is not None and res.word_entry.speak_text:
+                    self.tts.prefetch(res.word_entry.speak_text, lang=res.target_lang)
 
         elif action == "translate_error":
             if payload.get("seq") == self._req_seq:
@@ -217,7 +220,14 @@ class LiteTranslateApp:
             self.popup.show_error(payload.get("error", "OCR 识别失败"))
 
         elif action == "tts_state":
-            self.popup.set_speaking_state(payload.get("tag"))
+            self.popup.set_speaking_state(
+                payload.get("tag"),
+                status=str(payload.get("status", "playing")),
+            )
+
+        elif action == "tts_error":
+            self.popup.set_speaking_state(None)
+            self.popup.show_tts_error(str(payload.get("error", "")))
 
         elif action == "exit":
             self._running = False
@@ -315,9 +325,16 @@ class LiteTranslateApp:
             text=text,
             lang=lang,
             tag=tag,
-            on_start=lambda: self._events.put(("tts_state", {"tag": tag})),
-            on_end=lambda: self._events.put(("tts_state", {"tag": None})),
-            on_error=lambda err: self._events.put(("tts_state", {"tag": None})),
+            on_start=lambda: self._events.put(
+                ("tts_state", {"tag": tag, "status": "loading"})
+            ),
+            on_playing=lambda: self._events.put(
+                ("tts_state", {"tag": tag, "status": "playing"})
+            ),
+            on_end=lambda: self._events.put(
+                ("tts_state", {"tag": None, "status": "idle"})
+            ),
+            on_error=lambda err: self._events.put(("tts_error", {"error": err})),
         )
 
     def _handle_stop_speak(self) -> None:

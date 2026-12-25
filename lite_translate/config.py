@@ -256,6 +256,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "fallback_engines": ["bing", "google", "mymemory"],
     "source_lang": "auto",
     "target_lang": "auto",  # auto = zh<->en smart switch; or zh-Hans, en, ja, ko, fr, de, es, ru
+    "word_mode": True,  # single word/term -> structured POS + bilingual examples
     "proxy": "",  # e.g. "http://127.0.0.1:7890" (empty = use system proxy)
     "timeout_sec": 15,
     "hotkeys": {
@@ -294,6 +295,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         "volume": 1.0,  # 0.1 ~ 1.0
         "cache_enabled": True,
         "cache_max_mb": 50,
+        "prefetch_word": True,  # background prefetch clean word pronunciation for instant playback
         "mimo": {
             "base_url": "https://api.xiaomimimo.com/v1",
             "api_key": "",

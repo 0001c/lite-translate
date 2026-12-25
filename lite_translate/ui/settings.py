@@ -522,15 +522,27 @@ class SettingsDialog:
         # Restore clipboard, auto-hide & auto-start
         v_restore = tk.BooleanVar(value=bool(cfg.get("hotkeys", "restore_clipboard", default=True)))
         v_autohide = tk.BooleanVar(value=bool(cfg.get("ui", "auto_hide", default=True)))
+        v_word_mode = tk.BooleanVar(value=bool(cfg.get("word_mode", default=True)))
         v_autostart = tk.BooleanVar(value=is_auto_start_enabled())
         self._vars["restore_clipboard"] = v_restore
         self._vars["auto_hide"] = v_autohide
+        self._vars["word_mode"] = v_word_mode
         self._vars["auto_start"] = v_autostart
 
         opt_frame = ttk.Frame(parent)
         ttk.Checkbutton(opt_frame, text="划词取词后恢复原剪贴板", variable=v_restore).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(opt_frame, text="点击外部自动隐藏浮窗", variable=v_autohide).pack(side="left")
         add_row("交互行为", opt_frame)
+
+        add_row(
+            "单词词典模式",
+            ttk.Checkbutton(
+                parent,
+                text="单词/词语自动标注词性，并在独立例句区展示双语例句",
+                variable=v_word_mode,
+            ),
+            "朗读单词译文时仅朗读译文本身，支持单句朗读",
+        )
 
         add_row(
             "开机自启动",
@@ -978,6 +990,7 @@ class SettingsDialog:
         v_tts_rate = tk.StringVar(value=str(cfg.get("tts", "rate", default=1.0)))
         v_tts_vol = tk.StringVar(value=str(cfg.get("tts", "volume", default=1.0)))
         v_tts_cache = tk.BooleanVar(value=bool(cfg.get("tts", "cache_enabled", default=True)))
+        v_tts_prefetch = tk.BooleanVar(value=bool(cfg.get("tts", "prefetch_word", default=True)))
 
         # MiMo-V2.5-TTS vars
         mimo_cfg = cfg.get("tts", "mimo", default={}) or {}
@@ -1000,6 +1013,7 @@ class SettingsDialog:
         self._vars["tts_rate"] = v_tts_rate
         self._vars["tts_volume"] = v_tts_vol
         self._vars["tts_cache"] = v_tts_cache
+        self._vars["tts_prefetch"] = v_tts_prefetch
         self._vars["mimo_base_url"] = v_mimo_url
         self._vars["mimo_api_key"] = v_mimo_key
         self._vars["mimo_model"] = v_mimo_model
@@ -1128,8 +1142,9 @@ class SettingsDialog:
         ttk.Entry(rv_frame, textvariable=v_tts_rate, width=6).pack(side="left", padx=(4, 12))
         ttk.Label(rv_frame, text="音量 (0.1~1.0):").pack(side="left")
         ttk.Entry(rv_frame, textvariable=v_tts_vol, width=6).pack(side="left", padx=(4, 12))
-        ttk.Checkbutton(rv_frame, text="缓存音频", variable=v_tts_cache).pack(side="left")
-        add_row("语音参数", rv_frame, "语速作用于离线语音；MiMo 可用提示词控速")
+        ttk.Checkbutton(rv_frame, text="缓存音频", variable=v_tts_cache).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(rv_frame, text="预加载单词发音", variable=v_tts_prefetch).pack(side="left")
+        add_row("语音参数", rv_frame, "单词查词后后台预加载发音，点击朗读更快")
 
         tts_test_frame = tk.Frame(parent, bg=t.page_bg)
         tts_test_lbl = ttk.Label(tts_test_frame, text="", style="Muted.TLabel")
@@ -1762,6 +1777,7 @@ class SettingsDialog:
         cfg.set("hotkeys", "restore_clipboard", bool(self._vars["restore_clipboard"].get()))
 
         cfg.set("ui", "auto_hide", bool(self._vars["auto_hide"].get()))
+        cfg.set("word_mode", bool(self._vars["word_mode"].get()))
         cfg.set("ui", "theme", "light" if "亮色" in str(self._vars["theme"].get()) else "dark")
         try:
             cfg.set("ui", "opacity", max(0.75, min(1.0, float(self._vars["opacity"].get()))))
@@ -1809,6 +1825,7 @@ class SettingsDialog:
         # TTS & OCR
         self._apply_tts_vars_temporarily()
         cfg.set("tts", "cache_enabled", bool(self._vars["tts_cache"].get()))
+        cfg.set("tts", "prefetch_word", bool(self._vars["tts_prefetch"].get()))
         ocr_txt = str(self._vars["ocr_mode"].get())
         cfg.set("ocr", "mode", "ai_vision" if "AI" in ocr_txt else "windows")
         cfg.set("ocr", "language", str(self._vars["ocr_lang"].get()))

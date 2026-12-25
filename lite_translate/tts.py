@@ -1,15 +1,19 @@
-"""Lightweight TTS manager: Windows WinRT OneCore offline + Youdao/Google/MiMo-V2.5-TTS online with disk cache and native Win32 MCI playback."""
+"""Lightweight TTS manager: Windows WinRT OneCore offline + Youdao/Google/MiMo-V2.5-TTS online
+with disk cache, chunk pipelining, HTTP keep-alive, in-flight deduplication, word prefetch, and native Win32 MCI playback.
+"""
 
 from __future__ import annotations
 
 import base64
 import ctypes
 import hashlib
+import http.client
 import json
+import queue
 import re
+import ssl
 import subprocess
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,36 +64,76 @@ def _mci(cmd: str) -> tuple[int, str]:
 
 
 _SPLIT_RE = re.compile(r"(?<=[。！？.!?;；\n])\s*")
+_CLAUSE_RE = re.compile(r"(?<=[,，、:：])\s*")
 
 
-def split_tts_chunks(text: str, max_len: int = 160) -> list[str]:
-    """Split text along sentence boundaries for online TTS endpoints."""
+def split_tts_chunks(
+    text: str,
+    max_len: int = 160,
+    first_chunk_max_len: int | None = None,
+) -> list[str]:
+    """Split text along sentence boundaries for online TTS endpoints.
+
+    When *first_chunk_max_len* is smaller than *max_len*, the first chunk is kept
+    shorter to minimize time-to-first-audio (TTFA) during pipelined playback.
+    """
     cleaned = " ".join(text.strip().split())
     if not cleaned:
         return []
-    if len(cleaned) <= max_len:
+    first_limit = max(24, int(first_chunk_max_len)) if first_chunk_max_len else max_len
+    if len(cleaned) <= first_limit:
         return [cleaned]
 
     chunks: list[str] = []
     cur = ""
+
+    def _cur_limit() -> int:
+        return first_limit if not chunks else max_len
+
+    def _emit_long(part: str) -> None:
+        nonlocal cur
+        # Try splitting long sentence on clause punctuation before hard-wrapping
+        sub_parts = [p.strip() for p in _CLAUSE_RE.split(part) if p.strip()]
+        if len(sub_parts) > 1:
+            for sp in sub_parts:
+                lim = _cur_limit()
+                if len(cur) + len(sp) + (1 if cur else 0) <= lim:
+                    cur = f"{cur} {sp}".strip() if cur else sp
+                else:
+                    if cur:
+                        chunks.append(cur)
+                        cur = ""
+                    lim = _cur_limit()
+                    if len(sp) <= lim:
+                        cur = sp
+                    else:
+                        for i in range(0, len(sp), lim):
+                            seg = sp[i : i + lim].strip()
+                            if seg:
+                                chunks.append(seg)
+            return
+        lim = _cur_limit()
+        for i in range(0, len(part), lim):
+            seg = part[i : i + lim].strip()
+            if seg:
+                chunks.append(seg)
+
     for part in _SPLIT_RE.split(cleaned):
         part = part.strip()
         if not part:
             continue
-        if len(cur) + len(part) + 1 <= max_len:
+        lim = _cur_limit()
+        if len(cur) + len(part) + (1 if cur else 0) <= lim:
             cur = f"{cur} {part}".strip() if cur else part
         else:
             if cur:
                 chunks.append(cur)
                 cur = ""
-            if len(part) <= max_len:
+            lim = _cur_limit()
+            if len(part) <= lim:
                 cur = part
             else:
-                # Hard wrap overly long clause
-                for i in range(0, len(part), max_len):
-                    seg = part[i : i + max_len].strip()
-                    if seg:
-                        chunks.append(seg)
+                _emit_long(part)
     if cur:
         chunks.append(cur)
     return chunks
@@ -145,8 +189,96 @@ $synth.Dispose()
 """
 
 
+class _KeepAliveHTTPSPool:
+    """Tiny thread-safe HTTP/HTTPS keep-alive pool using stdlib http.client.
+
+    Avoids paying TCP + TLS handshake latency on back-to-back TTS clicks.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._conns: dict[tuple[str, str, int], http.client.HTTPConnection] = {}
+        self._ssl_ctx = ssl.create_default_context()
+
+    def post_json(
+        self, url: str, body: bytes, headers: dict[str, str], timeout: int
+    ) -> tuple[int, str, bytes]:
+        parsed = urllib.parse.urlsplit(url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        key = (scheme, host, port)
+
+        req_headers = dict(headers)
+        req_headers.setdefault("Connection", "keep-alive")
+
+        last_err: Exception | None = None
+        for attempt in range(2):
+            conn: http.client.HTTPConnection | None = None
+            with self._lock:
+                conn = self._conns.pop(key, None)
+            if conn is None:
+                if scheme == "https":
+                    conn = http.client.HTTPSConnection(
+                        host, port, timeout=timeout, context=self._ssl_ctx
+                    )
+                else:
+                    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            else:
+                conn.timeout = timeout
+            try:
+                conn.request("POST", path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                status = resp.status
+                reason = resp.reason
+                data = resp.read()
+                conn_hdr = (resp.getheader("Connection") or "").lower()
+                if "close" not in conn_hdr and status < 500:
+                    with self._lock:
+                        old = self._conns.get(key)
+                        self._conns[key] = conn
+                    if old is not None and old is not conn:
+                        try:
+                            old.close()
+                        except Exception:
+                            pass
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                return status, reason, data
+            except (
+                http.client.RemoteDisconnected,
+                http.client.BadStatusLine,
+                http.client.CannotSendRequest,
+                ConnectionResetError,
+                BrokenPipeError,
+                OSError,
+            ) as e:
+                last_err = e
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if attempt == 0:
+                    continue
+                raise
+        raise last_err or RuntimeError("HTTP keep-alive request failed")
+
+
+class _InFlightEntry:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.path: Path | None = None
+        self.error: Exception | None = None
+
+
 class TTSManager:
-    """Asynchronous TTS controller with instant stop/interrupt and local audio cache."""
+    """Asynchronous TTS controller with instant stop/interrupt, pipelining, prefetch, and local audio cache."""
 
     def __init__(self, config: ConfigManager, audio_cache: AudioDiskCache) -> None:
         self.config = config
@@ -156,6 +288,11 @@ class TTSManager:
         self._worker: threading.Thread | None = None
         self._current_tag: str | None = None
         self._play_seq = 0
+
+        self._inflight_lock = threading.Lock()
+        self._inflight: dict[str, _InFlightEntry] = {}
+        self._prefetch_stop = threading.Event()
+        self._http_pool = _KeepAliveHTTPSPool()
 
     @property
     def is_playing(self) -> bool:
@@ -169,8 +306,44 @@ class TTSManager:
 
     def stop(self) -> None:
         with self._lock:
+            self._play_seq += 1
             self._stop_event.set()
             self._current_tag = None
+
+    def prefetch(self, text: str, lang: str = "auto") -> None:
+        """Warm the disk cache for a short word/phrase in the background so clicking 朗读 is instant."""
+        cleaned = (text or "").strip()
+        if not cleaned or len(cleaned) > 80:
+            return
+        if not bool(self.config.get("tts", "cache_enabled", default=True)):
+            return
+        if not bool(self.config.get("tts", "prefetch_word", default=True)):
+            return
+
+        # Cancel any previous pending prefetch
+        with self._lock:
+            self._prefetch_stop.set()
+            stop_evt = threading.Event()
+            self._prefetch_stop = stop_evt
+
+        def _worker() -> None:
+            try:
+                if stop_evt.is_set():
+                    return
+                resolved_lang = detect_language(cleaned) if (not lang or lang == "auto") else lang
+                mode = self.config.get("tts", "mode", default="offline")
+                rate = float(self.config.get("tts", "rate", default=1.0))
+                if mode == "online":
+                    self._synthesize_online_chunk(cleaned, resolved_lang, use_cache=True, stop_evt=stop_evt)
+                else:
+                    self._synthesize_offline(cleaned, resolved_lang, rate, use_cache=True, stop_evt=stop_evt)
+            except Exception:
+                # Prefetch is purely best-effort; never surface errors
+                pass
+
+        threading.Thread(
+            target=_worker, daemon=True, name="LiteTranslate-TTS-Prefetch"
+        ).start()
 
     def speak(
         self,
@@ -178,6 +351,7 @@ class TTSManager:
         lang: str = "auto",
         tag: str = "",
         on_start: Callable[[], None] | None = None,
+        on_playing: Callable[[], None] | None = None,
         on_end: Callable[[], None] | None = None,
         on_error: Callable[[str], None] | None = None,
         fallback_to_offline: bool = True,
@@ -189,22 +363,18 @@ class TTSManager:
 
         with self._lock:
             if tag and self._current_tag == tag and self._worker and self._worker.is_alive():
+                self._play_seq += 1
                 self._stop_event.set()
                 self._current_tag = None
+                if on_end:
+                    # Ensure UI immediately leaves speaking/loading state on toggle-off
+                    threading.Thread(target=on_end, daemon=True).start()
                 return
-            # Interrupt any ongoing playback
+            # Interrupt any ongoing playback immediately without blocking caller UI thread
             self._stop_event.set()
-            old_worker = self._worker
             self._play_seq += 1
             seq = self._play_seq
-
-        if old_worker and old_worker.is_alive():
-            old_worker.join(timeout=0.5)
-
-        stop_evt = threading.Event()
-        with self._lock:
-            if seq != self._play_seq:
-                return
+            stop_evt = threading.Event()
             self._stop_event = stop_evt
             self._current_tag = tag
             t = threading.Thread(
@@ -215,6 +385,7 @@ class TTSManager:
                     stop_evt,
                     seq,
                     on_start,
+                    on_playing,
                     on_end,
                     on_error,
                     fallback_to_offline,
@@ -225,6 +396,10 @@ class TTSManager:
             self._worker = t
             t.start()
 
+    def _is_current(self, seq: int) -> bool:
+        with self._lock:
+            return seq == self._play_seq
+
     def _run_speak(
         self,
         text: str,
@@ -232,12 +407,14 @@ class TTSManager:
         stop_evt: threading.Event,
         seq: int,
         on_start: Callable[[], None] | None,
+        on_playing: Callable[[], None] | None,
         on_end: Callable[[], None] | None,
         on_error: Callable[[str], None] | None,
         fallback_to_offline: bool = True,
     ) -> None:
+        temp_files: list[Path] = []
         try:
-            if on_start:
+            if on_start and self._is_current(seq):
                 on_start()
 
             resolved_lang = detect_language(text) if (not lang or lang == "auto") else lang
@@ -246,37 +423,31 @@ class TTSManager:
             volume = float(self.config.get("tts", "volume", default=1.0))
             use_cache = bool(self.config.get("tts", "cache_enabled", default=True))
             self.audio_cache.set_max_mb(int(self.config.get("tts", "cache_max_mb", default=50)))
-
-            files: list[Path] = []
-            temp_files: list[Path] = []
+            vol_mci = max(50, min(1000, int(volume * 1000)))
 
             if mode == "online":
-                try:
-                    files, temp_files = self._prepare_online(
-                        text, resolved_lang, use_cache, stop_evt
-                    )
-                except Exception:
-                    if not fallback_to_offline:
-                        raise
-                    # Seamless fallback to offline Windows OneCore voice
-                    if not stop_evt.is_set():
-                        files, temp_files = self._prepare_offline(
-                            text, resolved_lang, rate, use_cache
-                        )
-            else:
-                files, temp_files = self._prepare_offline(
-                    text, resolved_lang, rate, use_cache
+                self._run_pipelined_online(
+                    text=text,
+                    lang=resolved_lang,
+                    rate=rate,
+                    vol_mci=vol_mci,
+                    use_cache=use_cache,
+                    stop_evt=stop_evt,
+                    seq=seq,
+                    on_playing=on_playing,
+                    fallback_to_offline=fallback_to_offline,
+                    temp_files=temp_files,
                 )
-
-            if stop_evt.is_set():
-                return
-
-            vol_mci = max(50, min(1000, int(volume * 1000)))
-            for idx, audio_path in enumerate(files):
-                if stop_evt.is_set():
-                    break
-                alias = f"lt_tts_{seq}_{idx}"
-                self._play_file_mci(audio_path, alias, vol_mci, stop_evt)
+            else:
+                path, is_temp = self._synthesize_offline(
+                    text, resolved_lang, rate, use_cache=use_cache, stop_evt=stop_evt
+                )
+                if is_temp:
+                    temp_files.append(path)
+                if not stop_evt.is_set():
+                    if on_playing and self._is_current(seq):
+                        on_playing()
+                    self._play_file_mci(path, f"lt_tts_{seq}_0", vol_mci, stop_evt)
 
             if use_cache:
                 self.audio_cache.prune()
@@ -287,98 +458,247 @@ class TTSManager:
                     except OSError:
                         pass
         except Exception as e:
-            if on_error and not stop_evt.is_set():
+            if on_error and not stop_evt.is_set() and self._is_current(seq):
                 on_error(str(e))
         finally:
+            is_cur = False
             with self._lock:
                 if seq == self._play_seq:
                     self._current_tag = None
-            if on_end:
+                    is_cur = True
+            if is_cur and on_end:
                 on_end()
 
-    def _prepare_offline(
-        self, text: str, lang: str, rate: float, use_cache: bool
-    ) -> tuple[list[Path], list[Path]]:
+    def _run_pipelined_online(
+        self,
+        *,
+        text: str,
+        lang: str,
+        rate: float,
+        vol_mci: int,
+        use_cache: bool,
+        stop_evt: threading.Event,
+        seq: int,
+        on_playing: Callable[[], None] | None,
+        fallback_to_offline: bool,
+        temp_files: list[Path],
+    ) -> None:
+        provider = self.config.get("tts", "online_provider", default="youdao")
+        if provider == "mimo":
+            # Shorter first chunk minimizes TTFA; subsequent chunks synthesize while chunk 0 plays
+            chunks = split_tts_chunks(text, max_len=240, first_chunk_max_len=120)
+        else:
+            chunks = split_tts_chunks(text, max_len=160, first_chunk_max_len=110)
+
+        if not chunks:
+            return
+
+        # Fast path: single chunk (all words and single example sentences!) — no extra thread needed
+        if len(chunks) == 1:
+            try:
+                path, is_temp = self._synthesize_online_chunk(
+                    chunks[0], lang, use_cache=use_cache, stop_evt=stop_evt
+                )
+            except Exception:
+                if not fallback_to_offline or stop_evt.is_set():
+                    raise
+                path, is_temp = self._synthesize_offline(
+                    text, lang, rate, use_cache=use_cache, stop_evt=stop_evt
+                )
+            if is_temp:
+                temp_files.append(path)
+            if not stop_evt.is_set():
+                if on_playing and self._is_current(seq):
+                    on_playing()
+                self._play_file_mci(path, f"lt_tts_{seq}_0", vol_mci, stop_evt)
+            return
+
+        # Multi-chunk pipelined path: synthesize chunk i+1 while chunk i is playing
+        q: queue.Queue[tuple[str, object]] = queue.Queue(maxsize=2)
+
+        def _producer() -> None:
+            try:
+                for idx, chunk in enumerate(chunks):
+                    if stop_evt.is_set():
+                        break
+                    try:
+                        path, is_temp = self._synthesize_online_chunk(
+                            chunk, lang, use_cache=use_cache, stop_evt=stop_evt
+                        )
+                    except Exception as err:
+                        if fallback_to_offline and not stop_evt.is_set():
+                            path, is_temp = self._synthesize_offline(
+                                chunk, lang, rate, use_cache=use_cache, stop_evt=stop_evt
+                            )
+                        else:
+                            q.put(("error", err))
+                            return
+                    if stop_evt.is_set():
+                        break
+                    while not stop_evt.is_set():
+                        try:
+                            q.put(("chunk", (idx, path, is_temp)), timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
+            finally:
+                try:
+                    q.put(("done", None), timeout=0.2)
+                except queue.Full:
+                    pass
+
+        prod = threading.Thread(
+            target=_producer, daemon=True, name="LiteTranslate-TTS-Fetch"
+        )
+        prod.start()
+
+        started_playing = False
+        while not stop_evt.is_set():
+            try:
+                kind, payload = q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if kind == "done":
+                break
+            if kind == "error":
+                raise payload  # type: ignore[misc]
+            idx, path, is_temp = payload  # type: ignore[misc]
+            if is_temp:
+                temp_files.append(path)
+            if stop_evt.is_set():
+                break
+            if not started_playing:
+                started_playing = True
+                if on_playing and self._is_current(seq):
+                    on_playing()
+            self._play_file_mci(path, f"lt_tts_{seq}_{idx}", vol_mci, stop_evt)
+
+    def _run_dedup(
+        self,
+        dedup_key: str,
+        stop_evt: threading.Event,
+        synth_fn: Callable[[], Path],
+    ) -> Path:
+        """Deduplicate concurrent synthesis of the same cache key (e.g. prefetch + user click)."""
+        is_owner = False
+        with self._inflight_lock:
+            entry = self._inflight.get(dedup_key)
+            if entry is None:
+                entry = _InFlightEntry()
+                self._inflight[dedup_key] = entry
+                is_owner = True
+
+        if not is_owner:
+            while not entry.done.wait(timeout=0.05):
+                if stop_evt.is_set():
+                    raise RuntimeError("TTS cancelled")
+            if entry.error is not None:
+                raise entry.error
+            if entry.path is not None and entry.path.exists():
+                return entry.path
+            # Fall through if file was removed
+            return synth_fn()
+
+        try:
+            path = synth_fn()
+            entry.path = path
+            return path
+        except Exception as e:
+            entry.error = e
+            raise
+        finally:
+            entry.done.set()
+            with self._inflight_lock:
+                if self._inflight.get(dedup_key) is entry:
+                    self._inflight.pop(dedup_key, None)
+
+    def _synthesize_offline(
+        self,
+        text: str,
+        lang: str,
+        rate: float,
+        use_cache: bool,
+        stop_evt: threading.Event,
+    ) -> tuple[Path, bool]:
         lang_prefix = self._winrt_lang_prefix(lang)
         key = f"winrt|{lang_prefix}|{rate:.2f}|{text}"
         out_path = self.audio_cache.get_path(key, ext=".wav")
-        temp_list: list[Path] = []
 
         if use_cache and out_path.exists() and out_path.stat().st_size > 100:
             self.audio_cache.touch(out_path)
-            return [out_path], temp_list
+            return out_path, False
 
-        # Write text to temp utf-8 file so quotes/newlines never break CLI args
-        txt_path = out_path.with_suffix(".txt")
-        tmp_wav = out_path.with_suffix(".tmp.wav")
-        try:
-            txt_path.write_text(text, encoding="utf-8")
-            script_path = self.audio_cache.cache_dir / "_winrt_tts.ps1"
-            if not script_path.exists() or script_path.read_text(encoding="utf-8") != _WINRT_TTS_PS:
-                script_path.write_text(_WINRT_TTS_PS, encoding="utf-8")
-            cmd = [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-File",
-                str(script_path),
-                "-TextFile",
-                str(txt_path),
-                "-OutWav",
-                str(tmp_wav),
-                "-LangPrefix",
-                lang_prefix,
-                "-Rate",
-                f"{rate:.2f}",
-            ]
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=25,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            if proc.returncode != 0 or not tmp_wav.exists() or tmp_wav.stat().st_size < 100:
-                err = (proc.stderr or proc.stdout or "").strip()[:200]
-                raise RuntimeError(f"系统离线朗读合成失败: {err}")
-            tmp_wav.replace(out_path)
-            if not use_cache:
-                temp_list.append(out_path)
-            return [out_path], temp_list
-        finally:
+        def _do() -> Path:
+            if use_cache and out_path.exists() and out_path.stat().st_size > 100:
+                self.audio_cache.touch(out_path)
+                return out_path
+            txt_path = out_path.with_suffix(".txt")
+            tmp_wav = out_path.with_suffix(".tmp.wav")
             try:
-                txt_path.unlink(missing_ok=True)
-                tmp_wav.unlink(missing_ok=True)
-            except OSError:
-                pass
+                txt_path.write_text(text, encoding="utf-8")
+                script_path = self.audio_cache.cache_dir / "_winrt_tts.ps1"
+                if not script_path.exists() or script_path.read_text(encoding="utf-8") != _WINRT_TTS_PS:
+                    script_path.write_text(_WINRT_TTS_PS, encoding="utf-8")
+                cmd = [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(script_path),
+                    "-TextFile",
+                    str(txt_path),
+                    "-OutWav",
+                    str(tmp_wav),
+                    "-LangPrefix",
+                    lang_prefix,
+                    "-Rate",
+                    f"{rate:.2f}",
+                ]
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=25,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if proc.returncode != 0 or not tmp_wav.exists() or tmp_wav.stat().st_size < 100:
+                    err = (proc.stderr or proc.stdout or "").strip()[:200]
+                    raise RuntimeError(f"系统离线朗读合成失败: {err}")
+                tmp_wav.replace(out_path)
+                return out_path
+            finally:
+                try:
+                    txt_path.unlink(missing_ok=True)
+                    tmp_wav.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
-    def _prepare_online(
-        self, text: str, lang: str, use_cache: bool, stop_evt: threading.Event
-    ) -> tuple[list[Path], list[Path]]:
+        path = self._run_dedup(key, stop_evt, _do)
+        return path, (not use_cache)
+
+    def _synthesize_online_chunk(
+        self, chunk: str, lang: str, use_cache: bool, stop_evt: threading.Event
+    ) -> tuple[Path, bool]:
         provider = self.config.get("tts", "online_provider", default="youdao")
         if provider == "mimo":
-            return self._prepare_mimo(text, lang, use_cache, stop_evt)
+            return self._synthesize_mimo_chunk(chunk, lang, use_cache, stop_evt)
+
+        key = f"online|{provider}|{lang}|{chunk}"
+        out_path = self.audio_cache.get_path(key, ext=".mp3")
+        if use_cache and out_path.exists() and out_path.stat().st_size > 200:
+            self.audio_cache.touch(out_path)
+            return out_path, False
 
         proxy = self.config.get("proxy", default="")
         timeout = int(self.config.get("timeout_sec", default=15))
-        opener = build_opener(proxy)
 
-        chunks = split_tts_chunks(text, max_len=160)
-        files: list[Path] = []
-        temp_list: list[Path] = []
-
-        for chunk in chunks:
-            if stop_evt.is_set():
-                break
-            key = f"online|{provider}|{lang}|{chunk}"
-            out_path = self.audio_cache.get_path(key, ext=".mp3")
+        def _do() -> Path:
             if use_cache and out_path.exists() and out_path.stat().st_size > 200:
                 self.audio_cache.touch(out_path)
-                files.append(out_path)
-                continue
-
+                return out_path
+            opener = build_opener(proxy)
             url = self._online_tts_url(provider, chunk, lang)
             req = urllib.request.Request(
                 url,
@@ -389,20 +709,18 @@ class TTSManager:
                 data = resp.read()
             if len(data) < 200:
                 raise RuntimeError("在线语音接口返回音频为空")
-
             tmp_mp3 = out_path.with_suffix(".tmp.mp3")
             tmp_mp3.write_bytes(data)
             tmp_mp3.replace(out_path)
-            files.append(out_path)
-            if not use_cache:
-                temp_list.append(out_path)
+            return out_path
 
-        return files, temp_list
+        path = self._run_dedup(key, stop_evt, _do)
+        return path, (not use_cache)
 
-    def _prepare_mimo(
-        self, text: str, lang: str, use_cache: bool, stop_evt: threading.Event
-    ) -> tuple[list[Path], list[Path]]:
-        """Synthesize speech using Xiaomi MiMo-V2.5-TTS via OpenAI-compatible Chat Completions API."""
+    def _synthesize_mimo_chunk(
+        self, chunk: str, lang: str, use_cache: bool, stop_evt: threading.Event
+    ) -> tuple[Path, bool]:
+        """Synthesize a single chunk using Xiaomi MiMo-V2.5-TTS via OpenAI-compatible Chat Completions API."""
         mimo_cfg = self.config.get("tts", "mimo", default={}) or {}
         base_url = (
             mimo_cfg.get("base_url") or "https://api.xiaomimimo.com/v1"
@@ -437,35 +755,39 @@ class TTSManager:
             )
             effective_style = style
 
-        proxy = self.config.get("proxy", default="")
-        timeout = max(int(self.config.get("timeout_sec", default=15)), 30)
-        opener = build_opener(proxy)
-
-        chunks = split_tts_chunks(text, max_len=600)
-        files: list[Path] = []
-        temp_list: list[Path] = []
-
         style_hash = (
             hashlib.sha256(effective_style.encode("utf-8")).hexdigest()[:12]
             if effective_style
             else ""
         )
         ext = f".{fmt}"
+        key = f"mimo|{model}|{resolved_voice}|{fmt}|{style_hash}|{chunk}"
+        out_path = self.audio_cache.get_path(key, ext=ext)
 
-        for chunk in chunks:
-            if stop_evt.is_set():
-                break
-            key = f"mimo|{model}|{resolved_voice}|{fmt}|{style_hash}|{chunk}"
-            out_path = self.audio_cache.get_path(key, ext=ext)
-            cached_path = out_path
-            if not (cached_path.exists() and cached_path.stat().st_size > 200) and ext != ".wav":
+        def _check_cached() -> Path | None:
+            if not use_cache:
+                return None
+            if out_path.exists() and out_path.stat().st_size > 200:
+                self.audio_cache.touch(out_path)
+                return out_path
+            if ext != ".wav":
                 alt_wav = out_path.with_suffix(".wav")
                 if alt_wav.exists() and alt_wav.stat().st_size > 200:
-                    cached_path = alt_wav
-            if use_cache and cached_path.exists() and cached_path.stat().st_size > 200:
-                self.audio_cache.touch(cached_path)
-                files.append(cached_path)
-                continue
+                    self.audio_cache.touch(alt_wav)
+                    return alt_wav
+            return None
+
+        hit = _check_cached()
+        if hit is not None:
+            return hit, False
+
+        proxy = (self.config.get("proxy", default="") or "").strip()
+        timeout = max(int(self.config.get("timeout_sec", default=15)), 30)
+
+        def _do() -> Path:
+            hit2 = _check_cached()
+            if hit2 is not None:
+                return hit2
 
             messages: list[dict[str, str]] = []
             if effective_style:
@@ -482,30 +804,44 @@ class TTSManager:
                 "audio": audio_obj,
                 "stream": False,
             }
-            req = urllib.request.Request(
-                endpoint,
-                data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json; charset=UTF-8",
-                    "Authorization": f"Bearer {api_key}",
-                    "User-Agent": USER_AGENT,
-                },
-                method="POST",
-            )
-            try:
-                with opener.open(req, timeout=timeout) as resp:
-                    raw = resp.read().decode("utf-8", errors="ignore")
-            except urllib.error.HTTPError as e:
-                err_body = ""
+            body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers = {
+                "Content-Type": "application/json; charset=UTF-8",
+                "Authorization": f"Bearer {api_key}",
+                "User-Agent": USER_AGENT,
+            }
+
+            if not proxy:
                 try:
-                    err_body = e.read().decode("utf-8", errors="ignore")[:240]
-                except Exception:
-                    pass
-                raise RuntimeError(
-                    f"MiMo TTS 请求失败 (HTTP {e.code}): {err_body or e.reason}"
-                ) from e
-            except Exception as e:
-                raise RuntimeError(f"MiMo TTS 连接失败: {e}") from e
+                    status, reason, raw_bytes = self._http_pool.post_json(
+                        endpoint, body_bytes, headers, timeout=timeout
+                    )
+                except Exception as e:
+                    raise RuntimeError(f"MiMo TTS 连接失败: {e}") from e
+                raw = raw_bytes.decode("utf-8", errors="ignore")
+                if status >= 400:
+                    raise RuntimeError(
+                        f"MiMo TTS 请求失败 (HTTP {status}): {raw[:240] or reason}"
+                    )
+            else:
+                opener = build_opener(proxy)
+                req = urllib.request.Request(
+                    endpoint, data=body_bytes, headers=headers, method="POST"
+                )
+                try:
+                    with opener.open(req, timeout=timeout) as resp:
+                        raw = resp.read().decode("utf-8", errors="ignore")
+                except urllib.error.HTTPError as e:
+                    err_body = ""
+                    try:
+                        err_body = e.read().decode("utf-8", errors="ignore")[:240]
+                    except Exception:
+                        pass
+                    raise RuntimeError(
+                        f"MiMo TTS 请求失败 (HTTP {e.code}): {err_body or e.reason}"
+                    ) from e
+                except Exception as e:
+                    raise RuntimeError(f"MiMo TTS 连接失败: {e}") from e
 
             try:
                 data = json.loads(raw)
@@ -540,11 +876,10 @@ class TTSManager:
             tmp_path = final_path.with_suffix(f".tmp{actual_ext}")
             tmp_path.write_bytes(audio_bytes)
             tmp_path.replace(final_path)
-            files.append(final_path)
-            if not use_cache:
-                temp_list.append(final_path)
+            return final_path
 
-        return files, temp_list
+        path = self._run_dedup(key, stop_evt, _do)
+        return path, (not use_cache)
 
     @staticmethod
     def _online_tts_url(provider: str, chunk: str, lang: str) -> str:
@@ -589,12 +924,12 @@ class TTSManager:
             rc, _ = _mci(f"play {alias}")
             if rc != 0:
                 raise RuntimeError(f"音频播放失败 (MCI code {rc})")
-            # Wait cleanly while playing, zero busy-spin
+            # Wait cleanly while playing, zero busy-spin, instant wakeup on stop
             while not stop_evt.is_set():
                 rc_s, mode = _mci(f"status {alias} mode")
                 if rc_s != 0 or mode.strip().lower() not in ("playing", "seeking"):
                     break
-                stop_evt.wait(0.08)
+                stop_evt.wait(0.05)
         finally:
             _mci(f"stop {alias}")
             _mci(f"close {alias}")

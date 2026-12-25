@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from tkinter import ttk
 from typing import Callable
 
 from ..config import ConfigManager
@@ -10,10 +11,12 @@ from ..lang import TARGET_LANGUAGES, lang_label, normalize_text
 from ..pricing import format_cost, format_tokens
 from ..translators import ENGINE_LABELS, TranslationResult
 from ..win32_host import get_monitor_work_area, set_clipboard_text
+from ..word_entry import WordTranslation
 from .theme import (
     Theme,
     apply_glass_window,
     apply_win11_window_style,
+    blend,
     dp,
     get_dpi_scale,
     get_theme,
@@ -59,15 +62,20 @@ class FloatingPopup:
 
         self._source_text = ""
         self._translated_text = ""
+        self._word_entry: WordTranslation | None = None
         self._detected_lang = "auto"
+        self._result_target_lang = "auto"
         self._target_lang = config.get("target_lang", default="auto")
         self._engine = config.get("engine", default="bing")
         self._speaking_tag: str | None = None
+        self._speaking_status: str = "idle"
         self._src_focused = False
         self._src_dirty = False
         self._ocr_loading = False
         self._updating_src = False
         self._base_status_text = "ESC 关闭 · 自动缓存 · 点原文可编辑"
+        self._tts_status_override: str | None = None
+        self._tts_err_job: str | None = None
 
         # Widget refs
         self._btn_engine: PillButton | None = None
@@ -75,6 +83,17 @@ class FloatingPopup:
         self._badge: GlassBadge | None = None
         self._btn_pin: PillButton | None = None
         self._src_card: RoundedPanel | None = None
+        self._tgt_card: RoundedPanel | None = None
+        self._examples_card: RoundedPanel | None = None
+        self._word_frame: tk.Frame | None = None
+        self._ex_count_badge: GlassBadge | None = None
+        self._ex_canvas: tk.Canvas | None = None
+        self._ex_sb: ttk.Scrollbar | None = None
+        self._ex_inner: tk.Frame | None = None
+        self._ex_win_id: int | None = None
+        self._ex_speak_btns: dict[str, tuple[PillButton, str]] = {}
+        self._ex_wrap_labels: list[tk.Label] = []
+        self._word_wrap_labels: list[tk.Label] = []
         self._src_lang_lbl: tk.Label | None = None
         self._tgt_lang_lbl: tk.Label | None = None
         self._src_box: tk.Text | None = None
@@ -325,6 +344,7 @@ class FloatingPopup:
             auto_height=False,
         )
         tgt_card.pack(fill="both", expand=True)
+        self._tgt_card = tgt_card
 
         tgt_bar = tk.Frame(tgt_card.body, bg=t.surface)
         tgt_bar.pack(fill="x", pady=(0, dp(s, 8)))
@@ -392,11 +412,168 @@ class FloatingPopup:
         self._tgt_box.configure(state="disabled")
         self._tgt_box.bind("<<Copy>>", lambda _e: self.on_suppress_clipboard(0.8))
 
+        # Structured word-meanings container (replaces _tgt_box in word mode)
+        self._word_frame = tk.Frame(tgt_card.body, bg=t.surface)
+        self._word_wrap_labels = []
+
+        # ---- Separate Example Sentences Card (shown only for word translations with examples) ----
+        self._configure_popup_scrollbar(win, t, s)
+        examples_card = RoundedPanel(
+            outer,
+            radius=dp(s, 16),
+            fill=t.surface,
+            stroke=t.glass_stroke,
+            padding=(dp(s, 14), dp(s, 10)),
+            auto_height=False,
+        )
+        self._examples_card = examples_card
+
+        ex_bar = tk.Frame(examples_card.body, bg=t.surface)
+        ex_bar.pack(fill="x", pady=(0, dp(s, 6)))
+
+        tk.Label(
+            ex_bar,
+            text="例句",
+            bg=t.surface,
+            fg=t.text_muted,
+            font=(t.font_family, 8, "bold"),
+        ).pack(side="left", padx=(0, dp(s, 6)))
+
+        self._ex_count_badge = GlassBadge(
+            ex_bar,
+            t,
+            text="",
+            bg=t.surface_alt,
+            fg=t.text_muted,
+            font_size=7,
+            padx=dp(s, 6),
+            pady=dp(s, 1),
+            dot=False,
+            outer_bg=t.surface,
+        )
+        self._ex_count_badge.pack(side="left")
+
+        tk.Label(
+            ex_bar,
+            text="点击右侧图标单句朗读",
+            bg=t.surface,
+            fg=t.text_muted,
+            font=(t.font_family, 7),
+        ).pack(side="right")
+
+        ex_scroll_wrap = tk.Frame(examples_card.body, bg=t.surface)
+        ex_scroll_wrap.pack(fill="both", expand=True)
+
+        self._ex_canvas = tk.Canvas(
+            ex_scroll_wrap,
+            bg=t.surface,
+            highlightthickness=0,
+            bd=0,
+            height=dp(s, 120),
+        )
+        self._ex_sb = ttk.Scrollbar(
+            ex_scroll_wrap,
+            orient="vertical",
+            command=self._ex_canvas.yview,
+            style="Popup.Vertical.TScrollbar",
+        )
+        self._ex_canvas.configure(yscrollcommand=self._ex_sb.set)
+        self._ex_canvas.pack(side="left", fill="both", expand=True)
+
+        self._ex_inner = tk.Frame(self._ex_canvas, bg=t.surface)
+        self._ex_win_id = self._ex_canvas.create_window(
+            (0, 0), window=self._ex_inner, anchor="nw"
+        )
+        self._ex_canvas.bind("<Configure>", self._on_ex_canvas_configure)
+        self._ex_inner.bind("<Configure>", self._on_ex_inner_configure)
+        self._ex_canvas.bind("<MouseWheel>", self._on_ex_mousewheel)
+        self._ex_speak_btns = {}
+        self._ex_wrap_labels = []
+
         win.bind("<Escape>", lambda _e: self.hide())
         win.bind("<FocusOut>", self._on_focus_out)
 
         self.win = win
         apply_win11_window_style(win, dark=(t.name == "dark"), rounded=True)
+
+    def _configure_popup_scrollbar(self, win: tk.Toplevel, t: Theme, s: float) -> None:
+        try:
+            style = ttk.Style(win)
+            try:
+                style.theme_use("clam")
+            except Exception:
+                pass
+            style.configure(
+                "Popup.Vertical.TScrollbar",
+                background=t.btn_bg,
+                troughcolor=t.surface,
+                bordercolor=t.surface,
+                lightcolor=t.surface_alt,
+                darkcolor=t.surface_alt,
+                arrowcolor=t.text_muted,
+                gripcount=0,
+                relief="flat",
+                borderwidth=0,
+                arrowsize=dp(s, 8),
+                width=dp(s, 8),
+            )
+            style.map(
+                "Popup.Vertical.TScrollbar",
+                background=[("active", t.btn_hover), ("pressed", t.btn_hover)],
+                darkcolor=[("active", t.btn_hover)],
+                lightcolor=[("active", t.surface_alt)],
+            )
+        except Exception:
+            pass
+
+    def _on_ex_canvas_configure(self, event) -> None:
+        if not self._ex_canvas or self._ex_win_id is None:
+            return
+        w = max(1, int(event.width))
+        self._ex_canvas.itemconfigure(self._ex_win_id, width=w)
+        # Keep example label wraplengths synced to real canvas width
+        s = self._scale
+        wrap = max(dp(s, 140), w - dp(s, 62))
+        for lbl in self._ex_wrap_labels:
+            if lbl.winfo_exists():
+                try:
+                    if int(lbl.cget("wraplength")) != wrap:
+                        lbl.configure(wraplength=wrap)
+                except Exception:
+                    pass
+        self._update_ex_scrollregion()
+
+    def _on_ex_inner_configure(self, _event=None) -> None:
+        self._update_ex_scrollregion()
+
+    def _update_ex_scrollregion(self) -> None:
+        if not self._ex_canvas or not self._ex_inner or not self._ex_sb:
+            return
+        bbox = self._ex_canvas.bbox("all")
+        if bbox:
+            self._ex_canvas.configure(scrollregion=bbox)
+        content_h = self._ex_inner.winfo_reqheight()
+        view_h = self._ex_canvas.winfo_height()
+        if view_h > 10 and content_h > view_h + 2:
+            if not self._ex_sb.winfo_ismapped():
+                self._ex_sb.pack(side="right", fill="y", padx=(dp(self._scale, 4), 0))
+        else:
+            if self._ex_sb.winfo_ismapped():
+                self._ex_sb.pack_forget()
+
+    def _on_ex_mousewheel(self, event) -> str | None:
+        if not self._ex_canvas or not self._ex_inner:
+            return None
+        if self._ex_inner.winfo_reqheight() <= self._ex_canvas.winfo_height() + 2:
+            return None
+        delta = -1 if event.delta > 0 else 1
+        self._ex_canvas.yview_scroll(delta * 2, "units")
+        return "break"
+
+    def _bind_ex_wheel_recursive(self, widget: tk.Misc) -> None:
+        widget.bind("<MouseWheel>", self._on_ex_mousewheel, add="+")
+        for child in widget.winfo_children():
+            self._bind_ex_wheel_recursive(child)
 
     def _ensure_window(self) -> None:
         desired_theme = self.config.get("ui", "theme", default="dark")
@@ -426,6 +603,9 @@ class FloatingPopup:
     ) -> None:
         self._source_text = source_text
         self._translated_text = ""
+        self._word_entry = None
+        self._result_target_lang = target_lang or self.config.get("target_lang", default="auto")
+        self._tts_status_override = None
         self._ocr_loading = False
         self._src_dirty = False
         self._src_focused = False
@@ -439,6 +619,7 @@ class FloatingPopup:
         self._ensure_window()
         assert self.win is not None
         was_visible = self.is_visible
+        self._show_plain_mode()
 
         if self._btn_engine:
             self._btn_engine.configure(
@@ -468,6 +649,249 @@ class FloatingPopup:
             self.win.focus_force()
         except Exception:
             pass
+
+    def _show_plain_mode(self) -> None:
+        """Restore standard single-card text layout and hide word/examples widgets."""
+        if self._word_frame and self._word_frame.winfo_exists():
+            self._word_frame.pack_forget()
+            for child in list(self._word_frame.winfo_children()):
+                child.destroy()
+            self._word_wrap_labels.clear()
+        if self._examples_card and self._examples_card.winfo_exists():
+            self._examples_card.pack_forget()
+        if self._ex_inner and self._ex_inner.winfo_exists():
+            for child in list(self._ex_inner.winfo_children()):
+                child.destroy()
+        self._ex_speak_btns.clear()
+        self._ex_wrap_labels.clear()
+        if self._tgt_box and self._tgt_box.winfo_exists():
+            if not self._tgt_box.winfo_ismapped():
+                self._tgt_box.pack(fill="both", expand=True)
+        if self._tgt_card and self._tgt_card.winfo_exists():
+            self._tgt_card._auto_height = False
+            self._tgt_card._last_need = -1
+            self._tgt_card._last_draw_key = None
+            self._tgt_card.pack_configure(fill="both", expand=True, pady=(0, 0))
+
+    def _render_word_mode(self, entry: WordTranslation) -> None:
+        """Render structured word meanings (POS badges + clean terms) and separate examples card."""
+        if not self.win or not self.win.winfo_exists():
+            return
+        t = self.theme
+        s = self._scale
+        font_sz = int(self.config.get("ui", "font_size", default=10))
+        base_w_logical = max(480, int(self.config.get("ui", "popup_width", default=480)))
+        meaning_wrap = dp(s, base_w_logical - 120)
+        ex_wrap = dp(s, base_w_logical - 122)
+
+        # Clear previous dynamic content
+        if self._word_frame:
+            for child in list(self._word_frame.winfo_children()):
+                child.destroy()
+        self._word_wrap_labels.clear()
+        if self._ex_inner:
+            for child in list(self._ex_inner.winfo_children()):
+                child.destroy()
+        self._ex_speak_btns.clear()
+        self._ex_wrap_labels.clear()
+
+        # Hide plain text box, show structured meanings frame
+        if self._tgt_box and self._tgt_box.winfo_exists():
+            self._tgt_box.pack_forget()
+
+        assert self._word_frame is not None
+        if entry.phonetic:
+            tk.Label(
+                self._word_frame,
+                text=entry.phonetic,
+                bg=t.surface,
+                fg=t.text_muted,
+                font=(t.font_family, 8),
+                anchor="w",
+            ).pack(fill="x", pady=(0, dp(s, 4)))
+
+        groups = entry.grouped_meanings()
+        if groups:
+            has_any_pos = any(bool(p) for p, _ in groups)
+            for idx, (pos, terms) in enumerate(groups):
+                row = tk.Frame(self._word_frame, bg=t.surface)
+                row.pack(fill="x", pady=(0 if idx == 0 else dp(s, 5), 0))
+                if has_any_pos:
+                    row.grid_columnconfigure(0, minsize=dp(s, 48))
+                    row.grid_columnconfigure(1, weight=1)
+                else:
+                    row.grid_columnconfigure(0, weight=1)
+
+                if pos:
+                    badge = GlassBadge(
+                        row,
+                        t,
+                        text=pos,
+                        bg=t.accent_soft,
+                        fg=t.accent_line,
+                        font_size=8,
+                        bold=True,
+                        padx=dp(s, 7),
+                        pady=dp(s, 1),
+                        dot=False,
+                        outer_bg=t.surface,
+                    )
+                    badge.grid(row=0, column=0, sticky="nw", padx=(0, dp(s, 8)), pady=(dp(s, 2), 0))
+
+                sample = " ".join(terms)
+                sep = "；" if any("\u4e00" <= ch <= "\u9fff" for ch in sample) else "; "
+                lbl = tk.Label(
+                    row,
+                    text=sep.join(terms),
+                    bg=t.surface,
+                    fg=t.text,
+                    font=(t.font_family, font_sz + 1),
+                    justify="left",
+                    anchor="w",
+                    wraplength=meaning_wrap,
+                )
+                lbl.grid(row=0, column=1 if has_any_pos else 0, sticky="ew")
+                self._word_wrap_labels.append(lbl)
+        else:
+            # Fallback if only examples were parsed
+            fallback_txt = entry.copy_text or self._translated_text
+            lbl = tk.Label(
+                self._word_frame,
+                text=fallback_txt,
+                bg=t.surface,
+                fg=t.text,
+                font=(t.font_family, font_sz + 1),
+                justify="left",
+                anchor="w",
+                wraplength=meaning_wrap,
+            )
+            lbl.pack(fill="x")
+            self._word_wrap_labels.append(lbl)
+
+        self._word_frame.pack(fill="x")
+
+        # Separate Examples Card
+        has_examples = bool(entry.examples)
+        if has_examples and self._examples_card and self._ex_inner and self._ex_canvas:
+            if self._tgt_card:
+                self._tgt_card._auto_height = True
+                self._tgt_card._last_need = -1
+                self._tgt_card._last_draw_key = None
+                self._tgt_card.pack_configure(fill="x", expand=False, pady=(0, dp(s, 8)))
+
+            if self._ex_count_badge:
+                self._ex_count_badge.configure(text=f"{len(entry.examples)} 句")
+
+            divider_color = blend(t.surface, t.glass_stroke, 0.55)
+            trans_btn_bg = t.surface_alt if t.name == "light" else t.btn_bg
+            for idx, ex in enumerate(entry.examples):
+                if idx > 0:
+                    tk.Frame(
+                        self._ex_inner, bg=divider_color, height=1
+                    ).pack(fill="x", pady=(dp(s, 7), dp(s, 7)))
+
+                # Single unified 3-column grid so sentence & translation share the exact same left rail
+                item = tk.Frame(self._ex_inner, bg=t.surface)
+                item.pack(fill="x")
+                item.grid_columnconfigure(0, minsize=dp(s, 22))
+                item.grid_columnconfigure(1, weight=1)
+
+                # Row 0: index + example sentence + speak button
+                tk.Label(
+                    item,
+                    text=f"{idx + 1}.",
+                    bg=t.surface,
+                    fg=t.accent_line,
+                    font=(t.font_family, 8, "bold"),
+                    anchor="nw",
+                ).grid(row=0, column=0, sticky="nw", padx=(0, dp(s, 4)), pady=(dp(s, 2), 0))
+
+                lbl_s = tk.Label(
+                    item,
+                    text=ex.sentence,
+                    bg=t.surface,
+                    fg=t.text,
+                    font=(t.font_family, font_sz),
+                    justify="left",
+                    anchor="w",
+                    wraplength=ex_wrap,
+                )
+                lbl_s.grid(row=0, column=1, sticky="ew")
+                self._ex_wrap_labels.append(lbl_s)
+
+                src_tag = f"ex_src_{idx}"
+                btn_s = PillButton(
+                    item,
+                    "",
+                    lambda i=idx: self._speak_example(i, "src"),
+                    t,
+                    kind="soft",
+                    icon="sound",
+                    icon_size=dp(s, 11),
+                    width=dp(s, 26),
+                    height=dp(s, 22),
+                    padx=0,
+                    pady=0,
+                    radius=dp(s, 7),
+                    outer_bg=t.surface,
+                )
+                btn_s.grid(row=0, column=2, sticky="ne", padx=(dp(s, 8), 0))
+                self._ex_speak_btns[src_tag] = (btn_s, "soft")
+
+                # Row 1: example translation + speak button
+                if ex.translation:
+                    lbl_t = tk.Label(
+                        item,
+                        text=ex.translation,
+                        bg=t.surface,
+                        fg=t.text_secondary,
+                        font=(t.font_family, max(8, font_sz - 1)),
+                        justify="left",
+                        anchor="w",
+                        wraplength=ex_wrap,
+                    )
+                    lbl_t.grid(row=1, column=1, sticky="ew", pady=(dp(s, 4), 0))
+                    self._ex_wrap_labels.append(lbl_t)
+
+                    tgt_tag = f"ex_tgt_{idx}"
+                    btn_t = PillButton(
+                        item,
+                        "",
+                        lambda i=idx: self._speak_example(i, "tgt"),
+                        t,
+                        kind="neutral",
+                        bg=trans_btn_bg,
+                        fg=t.text_secondary,
+                        icon="sound",
+                        icon_size=dp(s, 11),
+                        width=dp(s, 26),
+                        height=dp(s, 22),
+                        padx=0,
+                        pady=0,
+                        radius=dp(s, 7),
+                        outer_bg=t.surface,
+                    )
+                    btn_t.grid(row=1, column=2, sticky="ne", padx=(dp(s, 8), 0), pady=(dp(s, 3), 0))
+                    self._ex_speak_btns[tgt_tag] = (btn_t, "neutral")
+
+            self._bind_ex_wheel_recursive(self._ex_inner)
+            self._ex_canvas.yview_moveto(0.0)
+            self._ex_inner.update_idletasks()
+            inner_h = self._ex_inner.winfo_reqheight()
+            max_ex_h = dp(s, 280)
+            self._ex_canvas.configure(height=max(dp(s, 56), min(inner_h + dp(s, 2), max_ex_h)))
+            self._examples_card._last_need = -1
+            self._examples_card._last_draw_key = None
+            self._examples_card.pack(fill="both", expand=True)
+            self.win.after(20, self._update_ex_scrollregion)
+        else:
+            if self._examples_card and self._examples_card.winfo_exists():
+                self._examples_card.pack_forget()
+            if self._tgt_card:
+                self._tgt_card._auto_height = False
+                self._tgt_card._last_need = -1
+                self._tgt_card._last_draw_key = None
+                self._tgt_card.pack_configure(fill="both", expand=True, pady=(0, 0))
 
     def show_ocr_loading(self, x: int, y: int) -> None:
         self.show_loading(
@@ -505,7 +929,9 @@ class FloatingPopup:
             return
         self._ocr_loading = False
         self._translated_text = result.translated_text
+        self._word_entry = result.word_entry
         self._detected_lang = result.detected_lang
+        self._result_target_lang = result.target_lang
         self._engine = result.engine
 
         if self._btn_engine:
@@ -521,7 +947,12 @@ class FloatingPopup:
             self._source_text = result.source_text
             if not self._src_focused:
                 self._set_source_text(result.source_text, editable=True, reset_undo=True)
-        self._set_text(self._tgt_box, result.translated_text, max_lines=10, muted=False)
+
+        if result.word_entry is not None:
+            self._render_word_mode(result.word_entry)
+        else:
+            self._show_plain_mode()
+            self._set_text(self._tgt_box, result.translated_text, max_lines=10, muted=False)
 
         if self._badge:
             if result.from_cache:
@@ -570,6 +1001,8 @@ class FloatingPopup:
     def show_error(self, message: str) -> None:
         if not self.win or not self.win.winfo_exists():
             return
+        self._word_entry = None
+        self._show_plain_mode()
         if self._ocr_loading:
             self._ocr_loading = False
             self._source_text = ""
@@ -585,27 +1018,86 @@ class FloatingPopup:
         self._sync_src_edit_ui()
         self._auto_fit_height()
 
-    def set_speaking_state(self, tag: str | None) -> None:
+    def set_speaking_state(self, tag: str | None, status: str = "playing") -> None:
         self._speaking_tag = tag
+        self._speaking_status = status if tag else "idle"
         t = self.theme
+
         if self._btn_speak_src and self._btn_speak_src.winfo_exists():
             if tag == "source":
-                self._btn_speak_src.configure(
-                    text="停止", icon="stop", bg=t.accent_soft, fg=t.accent_line
-                )
+                if status == "loading":
+                    self._btn_speak_src.configure(
+                        text="合成中", icon="stop", bg=t.info_bg, fg=t.info
+                    )
+                else:
+                    self._btn_speak_src.configure(
+                        text="停止", icon="stop", bg=t.accent_soft, fg=t.accent_line
+                    )
             else:
                 self._btn_speak_src.configure(
                     text="朗读", icon="sound", bg=t.btn_bg, fg=t.text
                 )
+                self._btn_speak_src._hover_bg = t.btn_hover  # type: ignore[attr-defined]
+
         if self._btn_speak_tgt and self._btn_speak_tgt.winfo_exists():
             if tag == "target":
-                self._btn_speak_tgt.configure(
-                    text="停止", icon="stop", bg=t.accent, fg=t.accent_fg
-                )
+                if status == "loading":
+                    self._btn_speak_tgt.configure(
+                        text="合成中", icon="stop", bg=t.info_bg, fg=t.info
+                    )
+                else:
+                    self._btn_speak_tgt.configure(
+                        text="停止", icon="stop", bg=t.accent, fg=t.accent_fg
+                    )
             else:
                 self._btn_speak_tgt.configure(
                     text="朗读", icon="sound", bg=t.btn_bg, fg=t.text_secondary
                 )
+                self._btn_speak_tgt._hover_bg = t.btn_hover  # type: ignore[attr-defined]
+
+        trans_btn_bg = t.surface_alt if t.name == "light" else t.btn_bg
+        for ex_tag, (btn, rest_kind) in list(self._ex_speak_btns.items()):
+            if not btn.winfo_exists():
+                continue
+            if tag == ex_tag:
+                if status == "loading":
+                    btn.configure(icon="stop", bg=t.info_bg, fg=t.info)
+                else:
+                    btn.configure(icon="stop", bg=t.accent, fg=t.accent_fg)
+                    btn._hover_bg = t.accent_hover  # type: ignore[attr-defined]
+            else:
+                if rest_kind == "soft":
+                    btn.configure(icon="sound", bg=t.accent_soft, fg=t.accent_line)
+                    btn._hover_bg = t.accent_soft_hover  # type: ignore[attr-defined]
+                else:
+                    btn.configure(icon="sound", bg=trans_btn_bg, fg=t.text_secondary)
+                    btn._hover_bg = t.btn_hover  # type: ignore[attr-defined]
+
+        if tag and status == "loading":
+            self._tts_status_override = "正在合成语音，再次点击可取消..."
+        else:
+            self._tts_status_override = None
+        self._sync_src_edit_ui()
+
+    def show_tts_error(self, message: str) -> None:
+        if not self.win or not self.win.winfo_exists():
+            return
+        if self._tts_err_job:
+            try:
+                self.win.after_cancel(self._tts_err_job)
+            except Exception:
+                pass
+            self._tts_err_job = None
+        short = (message or "朗读失败").strip().splitlines()[0][:64]
+        self._tts_status_override = f"朗读失败：{short}"
+        self._sync_src_edit_ui()
+
+        def _clear() -> None:
+            self._tts_err_job = None
+            self._tts_status_override = None
+            self._sync_src_edit_ui()
+
+        self._tts_err_job = self.win.after(4000, _clear)
 
     @staticmethod
     def _calc_text_lines(
@@ -678,8 +1170,10 @@ class FloatingPopup:
         max_w = int(monitor_w * 0.85)
         width = min(max_w, max(base_w, self.win.winfo_reqwidth() + dp(s, 12)))
 
-        max_h_cfg = dp(s, max(520, int(self.config.get("ui", "popup_max_height", default=520))))
-        max_h = min(max_h_cfg, int(monitor_h * 0.80))
+        cfg_max_h = int(self.config.get("ui", "popup_max_height", default=520))
+        min_cap = 660 if (self._word_entry and self._word_entry.examples) else 520
+        max_h_cfg = dp(s, max(min_cap, cfg_max_h))
+        max_h = min(max_h_cfg, int(monitor_h * 0.82))
         req_h = self.win.winfo_reqheight() + dp(s, 10)
         height = min(max_h, max(dp(s, 230), req_h))
         return width, height
@@ -687,7 +1181,7 @@ class FloatingPopup:
     def _auto_fit_height(self) -> None:
         if not self.win or not self.win.winfo_exists():
             return
-        if self._tgt_box and self._translated_text:
+        if self._word_entry is None and self._tgt_box and self._translated_text:
             lines = self._calc_text_lines(
                 self._translated_text, approx_chars=34, min_lines=2, max_lines=10
             )
@@ -815,7 +1309,9 @@ class FloatingPopup:
                 )
                 self._btn_edit_src._hover_bg = t.btn_hover  # type: ignore[attr-defined]
         if self._status_lbl and self._status_lbl.winfo_exists():
-            if self._ocr_loading:
+            if self._tts_status_override:
+                self._status_lbl.configure(text=self._tts_status_override)
+            elif self._ocr_loading:
                 self._status_lbl.configure(text=self._base_status_text)
             elif self._src_dirty:
                 self._status_lbl.configure(
@@ -969,9 +1465,34 @@ class FloatingPopup:
             self.on_speak(text, lang, "source")
 
     def _speak_target(self) -> None:
+        if self._word_entry is not None:
+            speak_text = self._word_entry.speak_text
+            if speak_text:
+                tgt = (
+                    self._result_target_lang
+                    if self._result_target_lang and self._result_target_lang != "auto"
+                    else (self._target_lang if self._target_lang != "auto" else "auto")
+                )
+                self.on_speak(speak_text, tgt, "target")
+            return
         if self._translated_text:
-            tgt = self._target_lang if self._target_lang != "auto" else "auto"
+            tgt = (
+                self._result_target_lang
+                if self._result_target_lang and self._result_target_lang != "auto"
+                else (self._target_lang if self._target_lang != "auto" else "auto")
+            )
             self.on_speak(self._translated_text, tgt, "target")
+
+    def _speak_example(self, idx: int, which: str) -> None:
+        if not self._word_entry or idx < 0 or idx >= len(self._word_entry.examples):
+            return
+        ex = self._word_entry.examples[idx]
+        if which == "src":
+            if ex.sentence:
+                self.on_speak(ex.sentence, ex.sentence_lang or "auto", f"ex_src_{idx}")
+        else:
+            if ex.translation:
+                self.on_speak(ex.translation, ex.translation_lang or "auto", f"ex_tgt_{idx}")
 
     def _copy_source(self) -> None:
         text = self._get_current_source_text()
@@ -989,10 +1510,15 @@ class FloatingPopup:
             )
 
     def _copy_target(self) -> None:
-        if not self._translated_text:
+        copy_text = (
+            self._word_entry.copy_text
+            if self._word_entry is not None
+            else self._translated_text
+        )
+        if not copy_text:
             return
         self.on_suppress_clipboard(0.8)
-        set_clipboard_text(self._translated_text)
+        set_clipboard_text(copy_text)
         if self._btn_copy_tgt and self.win:
             self._btn_copy_tgt.configure(text="已复制", icon="check")
             self.win.after(

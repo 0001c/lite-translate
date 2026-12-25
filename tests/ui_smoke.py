@@ -38,6 +38,7 @@ from lite_translate.ui.quick_input import QuickInputBar  # noqa: E402
 from lite_translate.ui.settings import SettingsDialog  # noqa: E402
 from lite_translate.ui.snip_overlay import ScreenshotSnipOverlay  # noqa: E402
 from lite_translate.win32_host import enable_dpi_awareness  # noqa: E402
+from lite_translate.word_entry import parse_word_translation  # noqa: E402
 
 
 def log(msg: str) -> None:
@@ -81,6 +82,43 @@ def grab(win: tk.Misc, name: str, pad_top: int = 0, settle: float = 0.35) -> Non
 
 SAMPLE_SRC = "Good design is as little design as possible. Less, but better."
 SAMPLE_TGT = "好的设计是尽可能少的设计。少，却更好。"
+SAMPLE_WORD_RAW = (
+    "词义：\n"
+    "- [adj.] local; partial\n"
+    "- [n.] part\n"
+    "例句：\n"
+    "1. The doctor used a local anesthetic during the procedure.\n"
+    "译文：医生在手术过程中使用了局部麻醉剂。\n"
+    "2. The damage is limited to a small part of the building.\n"
+    "译文：损坏仅限于建筑物的一个小局部。\n"
+    "3. We need to address both the overall plan and its local details.\n"
+    "译文：我们需要同时处理总体规划和局部细节。"
+)
+
+
+def fake_word_result() -> TranslationResult:
+    we = parse_word_translation(
+        SAMPLE_WORD_RAW, source_text="局部", detected_lang="zh-Hans", target_lang="en"
+    )
+    return TranslationResult(
+        source_text="局部",
+        translated_text=SAMPLE_WORD_RAW,
+        source_lang="auto",
+        target_lang="en",
+        detected_lang="zh-Hans",
+        engine="ai",
+        model="deepseek-flash",
+        from_cache=False,
+        elapsed_ms=420,
+        hit_count=0,
+        prompt_tokens=96,
+        completion_tokens=128,
+        total_tokens=224,
+        cost=0.0006,
+        currency="CNY",
+        usage_estimated=False,
+        word_entry=we,
+    )
 
 
 def fake_result(theme_cfg: ConfigManager, *, error: bool = False) -> TranslationResult:
@@ -160,6 +198,13 @@ def scenario_popup(root: tk.Tk, theme: str) -> None:
     assert popup.pinned is False
     popup.show_error("请求超时：请检查网络代理或 AI 配置")
     grab(popup.win, f"popup_{theme}_error.png")
+
+    # Word dictionary mode with separate examples card & per-sentence TTS buttons
+    popup.show_loading("局部", 260, 140, engine="ai", target_lang="auto")
+    popup.show_result(fake_word_result())
+    pump(root, 0.15)
+    grab(popup.win, f"popup_{theme}_word.png")
+
     popup.win.destroy()
     log(f"popup[{theme}] states OK")
 

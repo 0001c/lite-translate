@@ -32,6 +32,12 @@ from .pricing import (
     estimate_text_tokens,
     parse_api_usage,
 )
+from .word_entry import (
+    WordTranslation,
+    build_word_system_prompt,
+    is_single_word_or_term,
+    parse_word_translation,
+)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -68,6 +74,7 @@ class TranslationResult:
     cost: float = 0.0
     currency: str = "CNY"
     usage_estimated: bool = False
+    word_entry: WordTranslation | None = None
 
 
 def build_opener(proxy: str = "") -> urllib.request.OpenerDirector:
@@ -717,7 +724,15 @@ class TranslationService:
 
         ai_cfg = self.config.get("ai", default={}) or {}
         model = ai_cfg.get("model", "") if eng == "ai" else ""
-        prompt = ai_cfg.get("system_prompt", "") if eng == "ai" else ""
+        base_prompt = ai_cfg.get("system_prompt", "") if eng == "ai" else ""
+        word_mode = bool(self.config.get("word_mode", default=True))
+        is_word_query = word_mode and is_single_word_or_term(norm)
+        detected_src = detect_language(norm) if src == "auto" else src
+        prompt = (
+            build_word_system_prompt(base_prompt, detected_src, resolved_tgt)
+            if (eng == "ai" and is_word_query)
+            else base_prompt
+        )
         currency, in_price, out_price, is_local = self._get_ai_pricing(ai_cfg)
 
         cache_key = TranslationCache.make_key(
@@ -732,6 +747,24 @@ class TranslationService:
         # 1. Cache lookup (saves API cost & gives <1ms response!)
         if cache_enabled and not force_refresh:
             cached = self.cache.get(cache_key)
+            if cached is None and eng == "ai" and is_word_query and prompt != base_prompt:
+                # Gracefully reuse legacy cached word translations (created before structured word_mode)
+                legacy_key = TranslationCache.make_key(
+                    text=norm,
+                    source_lang=src,
+                    target_lang=resolved_tgt,
+                    engine=eng,
+                    model=model,
+                    prompt=base_prompt,
+                )
+                legacy_cached = self.cache.get(legacy_key)
+                if legacy_cached is not None and parse_word_translation(
+                    legacy_cached.translated_text,
+                    source_text=norm,
+                    detected_lang=legacy_cached.detected_lang,
+                    target_lang=resolved_tgt,
+                ) is not None:
+                    cached = legacy_cached
             if cached is not None and cached.engine == eng:
                 saved_p = 0
                 saved_c = 0
@@ -763,6 +796,14 @@ class TranslationService:
                         estimated=saved_est,
                         from_cache=True,
                     )
+                cached_word = WordTranslation.from_json(
+                    cached.word_data, raw_text=cached.translated_text
+                ) or parse_word_translation(
+                    cached.translated_text,
+                    source_text=norm,
+                    detected_lang=cached.detected_lang,
+                    target_lang=resolved_tgt,
+                )
                 return TranslationResult(
                     source_text=norm,
                     translated_text=cached.translated_text,
@@ -780,6 +821,7 @@ class TranslationService:
                     cost=saved_cost,
                     currency=currency,
                     usage_estimated=saved_est,
+                    word_entry=cached_word,
                 )
 
         # 2. Execute translation
@@ -844,7 +886,15 @@ class TranslationService:
             if last_err is not None:
                 raise TranslationError(f"免费翻译引擎均失败: {last_err}") from last_err
 
-        # 3. Store in cache under the actual engine that produced the translation
+        # 3. Parse structured word entry & store in cache under the actual engine
+        word_entry = parse_word_translation(
+            translated,
+            source_text=norm,
+            detected_lang=detected,
+            target_lang=resolved_tgt,
+        )
+        word_data = word_entry.to_json() if word_entry is not None else ""
+
         if not (cancel_event and cancel_event.is_set()):
             if cache_enabled:
                 store_key = (
@@ -870,6 +920,7 @@ class TranslationService:
                     model=model,
                     prompt_tokens=ai_usage.prompt_tokens if ai_usage else 0,
                     completion_tokens=ai_usage.completion_tokens if ai_usage else 0,
+                    word_data=word_data,
                 )
             else:
                 self.cache.record_api_call_only()
@@ -908,4 +959,5 @@ class TranslationService:
             cost=ai_cost if used_engine == "ai" else 0.0,
             currency=currency,
             usage_estimated=ai_usage.estimated if ai_usage else False,
+            word_entry=word_entry,
         )

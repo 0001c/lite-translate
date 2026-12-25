@@ -429,6 +429,187 @@ def test_double_copy_detector() -> None:
     check(not any(fired), "sliding burst window coalesces slower multi-format writes")
 
 
+def test_word_translation_and_tts() -> None:
+    """Underlying word detection, parsing, POS-free TTS text, cache roundtrip, and popup UI."""
+    print("[word translation / tts optimization]")
+    import threading  # noqa: PLC0415
+
+    from lite_translate.tts import TTSManager, split_tts_chunks  # noqa: PLC0415
+    from lite_translate.word_entry import (  # noqa: PLC0415
+        WordTranslation,
+        build_word_system_prompt,
+        is_single_word_or_term,
+        parse_word_translation,
+        strip_pos_for_tts,
+    )
+
+    # 1. Word / lexical-term detection
+    for w in ("局部", "人工智能", "local", "well-known", "don't", "こんにちは"):
+        check(is_single_word_or_term(w), f"single word detected: {w}")
+    for s in ("Hello world", "Good design is little.", "https://example.com", "局部\n第二行", ""):
+        check(not is_single_word_or_term(s), f"non-word rejected: {s!r}")
+
+    # 2. Legacy/screenshot format parsing (exact format from user screenshot)
+    legacy_raw = (
+        "local (adjective); partial (adjective); part (noun)\n\n"
+        "1. The doctor used a local anesthetic during the procedure.\n"
+        "译文：医生在手术过程中使用了局部麻醉剂。\n"
+        "2. The damage is limited to a small part of the building.\n"
+        "译文：损坏仅限于建筑物的一个小局部。\n"
+        "3. We need to address both the overall plan and its local details.\n"
+        "译文：我们需要同时处理总体规划和局部细节。\n"
+        "4. This is only a partial solution to the problem.\n"
+        "译文：这只是该问题的局部解决方案。"
+    )
+    we = parse_word_translation(legacy_raw, source_text="局部", detected_lang="zh-Hans", target_lang="en")
+    check(we is not None, "legacy screenshot format parsed as WordTranslation")
+    assert we is not None
+    check(we.grouped_meanings() == [("adj.", ["local", "partial"]), ("n.", ["part"])], "meanings grouped by normalized POS")
+    check(we.speak_text == "local, partial, part", f"word TTS strips POS & examples (got {we.speak_text!r})")
+    check("adjective" not in we.speak_text and "noun" not in we.speak_text and "adj" not in we.speak_text, "no POS in speak_text")
+    check(len(we.examples) == 4, f"parsed all 4 examples ({len(we.examples)})")
+    check(we.examples[0].sentence_lang == "en" and we.examples[0].translation_lang == "zh-Hans", "example languages detected")
+
+    # 3. Structured protocol format parsing (en -> zh-Hans)
+    struct_raw = (
+        "词义：\n"
+        "- [adj.] 短暂的；转瞬即逝的\n"
+        "- [n.] 短命的事物\n"
+        "例句：\n"
+        "1. Fashion trends are often ephemeral.\n"
+        "译文：时尚潮流往往是短暂的。\n"
+        "2. Fame in the internet age can be ephemeral.\n"
+        "译文：互联网时代的名气转瞬即逝。"
+    )
+    we2 = parse_word_translation(struct_raw, source_text="ephemeral", detected_lang="en", target_lang="zh-Hans")
+    check(we2 is not None and len(we2.examples) == 2, "structured en->zh word entry parsed")
+    assert we2 is not None
+    check(we2.speak_text == "短暂的，转瞬即逝的，短命的事物", f"zh word TTS clean ({we2.speak_text!r})")
+    check(we2.examples[0].sentence_lang == "en" and we2.examples[0].translation_lang == "zh-Hans", "en->zh example langs")
+
+    # 4. Normal sentence should NOT become WordTranslation
+    check(parse_word_translation("好的设计是尽可能少的设计。", source_text="Good design is as little design as possible.") is None, "normal sentence returns None")
+    check(strip_pos_for_tts("local (adjective); part (noun)") == "local, part", "strip_pos_for_tts fallback works")
+    prompt = build_word_system_prompt("翻译为{target_lang}。", "zh-Hans", "en")
+    check("【单词词典输出规范" in prompt and "例句" in prompt, "word system prompt appended")
+
+    # 5. Cache word_data JSON roundtrip
+    db = TMP / "cache_word_regression.db"
+    for p in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
+        if p.exists():
+            p.unlink()
+    cache = TranslationCache(db_path=db)
+    cache.put(
+        cache_key="kw1",
+        source_text="局部",
+        translated_text=legacy_raw,
+        source_lang="auto",
+        target_lang="en",
+        detected_lang="zh-Hans",
+        engine="ai",
+        model="deepseek-chat",
+        word_data=we.to_json(),
+    )
+    ce = cache.get("kw1")
+    check(ce is not None and bool(ce.word_data), "cache stores word_data")
+    restored = WordTranslation.from_json(ce.word_data, raw_text=ce.translated_text) if ce else None
+    check(restored is not None and restored.speak_text == "local, partial, part" and len(restored.examples) == 4, "word_data roundtrips faithfully")
+    cache.close()
+
+    # 6. TTS chunking & in-flight deduplication
+    chunks = split_tts_chunks(
+        "First short sentence here. Second sentence is much longer and continues talking about many different details in the paragraph. Third sentence finishes the thought.",
+        max_len=160,
+        first_chunk_max_len=60,
+    )
+    check(len(chunks) >= 2 and len(chunks[0]) <= 60, f"first TTS chunk kept short for fast TTFA ({len(chunks[0])} chars)")
+
+    cfg_tts = ConfigManager(TMP / "tts_dedup_cfg.json")
+    audio_tts = AudioDiskCache(TMP / "tts_dedup_cache")
+    mgr = TTSManager(cfg_tts, audio_tts)
+    calls_count = {"n": 0}
+    dummy_file = TMP / "tts_dedup_dummy.mp3"
+    dummy_file.write_bytes(b"0" * 300)
+
+    def _slow_synth() -> Path:
+        calls_count["n"] += 1
+        time.sleep(0.08)
+        return dummy_file
+
+    results_dedup: list[Path] = []
+    ev = threading.Event()
+    t1 = threading.Thread(target=lambda: results_dedup.append(mgr._run_dedup("k_same", ev, _slow_synth)))
+    t2 = threading.Thread(target=lambda: results_dedup.append(mgr._run_dedup("k_same", ev, _slow_synth)))
+    t1.start()
+    time.sleep(0.01)
+    t2.start()
+    t1.join()
+    t2.join()
+    check(calls_count["n"] == 1 and len(results_dedup) == 2, "TTS in-flight deduplication avoids duplicate requests")
+
+    # 7. Popup word mode + separate examples UI + per-item TTS callbacks
+    enable_dpi_awareness()
+    root = tk.Tk()
+    root.withdraw()
+    cfg = ConfigManager(TMP / "popup_word_cfg.json")
+    cfg.set("ui", "theme", "light")
+    cfg.set("ui", "popup_width", 480)
+    spoken: list[tuple[str, str, str]] = []
+    popup = FloatingPopup(
+        root,
+        cfg,
+        on_retranslate=lambda *a: None,
+        on_speak=lambda txt, lang, tag: spoken.append((txt, lang, tag)),
+        on_stop_speak=lambda: None,
+        on_open_settings=lambda: None,
+        on_suppress_clipboard=lambda _d: None,
+    )
+    popup.show_loading("局部", 140, 140, engine="ai", target_lang="auto")
+    popup.win.withdraw()
+    word_res = TranslationResult(
+        source_text="局部",
+        translated_text=legacy_raw,
+        source_lang="auto",
+        target_lang="en",
+        detected_lang="zh-Hans",
+        engine="ai",
+        model="deepseek-flash",
+        word_entry=we,
+    )
+    popup.show_result(word_res)
+    root.update_idletasks()
+    check(popup._examples_card is not None and bool(popup._examples_card.winfo_manager()), "examples card shown in word mode")
+    check(len(popup._ex_speak_btns) == 8, f"per-sentence src/tgt speak buttons created ({len(popup._ex_speak_btns)})")
+
+    popup._speak_target()
+    check(spoken[-1] == ("local, partial, part", "en", "target"), f"word target speak reads clean words only ({spoken[-1]})")
+    popup._speak_example(0, "src")
+    check(spoken[-1] == ("The doctor used a local anesthetic during the procedure.", "en", "ex_src_0"), "example 1 src speak")
+    popup._speak_example(0, "tgt")
+    check(spoken[-1] == ("医生在手术过程中使用了局部麻醉剂。", "zh-Hans", "ex_tgt_0"), "example 1 tgt speak")
+
+    popup.set_speaking_state("ex_src_0", status="loading")
+    popup.set_speaking_state("ex_src_0", status="playing")
+    popup.set_speaking_state(None)
+
+    # Switching back to normal sentence hides examples card
+    plain_res = TranslationResult(
+        source_text="Hello world",
+        translated_text="你好，世界！",
+        source_lang="en",
+        target_lang="zh-Hans",
+        detected_lang="en",
+        engine="ai",
+        model="deepseek-flash",
+        word_entry=None,
+    )
+    popup.show_result(plain_res)
+    root.update_idletasks()
+    check(popup._examples_card is not None and not bool(popup._examples_card.winfo_manager()), "examples card hidden for normal sentence")
+    popup.win.destroy()
+    root.destroy()
+
+
 def main() -> int:
     tests = (
         test_theme_tokens,
@@ -439,6 +620,7 @@ def main() -> int:
         test_aa_rasterization,
         test_popup_edit_flow,
         test_ai_presets_and_profiles,
+        test_word_translation_and_tts,
     )
     for fn in tests:
         fn()

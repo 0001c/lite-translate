@@ -32,6 +32,7 @@ class CacheEntry:
     last_used_at: float
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    word_data: str = ""
 
 
 @dataclass
@@ -149,6 +150,10 @@ class TranslationCache:
                 self._conn.execute(
                     "ALTER TABLE translations ADD COLUMN completion_tokens INTEGER NOT NULL DEFAULT 0"
                 )
+            if "word_data" not in cols:
+                self._conn.execute(
+                    "ALTER TABLE translations ADD COLUMN word_data TEXT NOT NULL DEFAULT ''"
+                )
             self._conn.commit()
 
     def update_limits(
@@ -213,7 +218,7 @@ class TranslationCache:
                 """
                 SELECT cache_key, source_text, translated_text, source_lang,
                        target_lang, detected_lang, engine, model, hit_count,
-                       created_at, last_used_at, prompt_tokens, completion_tokens
+                       created_at, last_used_at, prompt_tokens, completion_tokens, word_data
                 FROM translations
                 WHERE cache_key = ?
                 """,
@@ -268,6 +273,7 @@ class TranslationCache:
         model: str = "",
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        word_data: str = "",
     ) -> CacheEntry:
         now = time.time()
         norm_src = normalize_text(source_text)
@@ -285,6 +291,7 @@ class TranslationCache:
             last_used_at=now,
             prompt_tokens=max(0, int(prompt_tokens)),
             completion_tokens=max(0, int(completion_tokens)),
+            word_data=str(word_data or ""),
         )
         with self._lock:
             self._conn.execute(
@@ -292,15 +299,17 @@ class TranslationCache:
                 INSERT INTO translations (
                     cache_key, source_text, translated_text, source_lang,
                     target_lang, detected_lang, engine, model, char_count,
-                    hit_count, created_at, last_used_at, prompt_tokens, completion_tokens
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                    hit_count, created_at, last_used_at, prompt_tokens, completion_tokens,
+                    word_data
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
                 ON CONFLICT(cache_key) DO UPDATE SET
                     translated_text = excluded.translated_text,
                     detected_lang = excluded.detected_lang,
                     created_at = excluded.created_at,
                     last_used_at = excluded.last_used_at,
                     prompt_tokens = excluded.prompt_tokens,
-                    completion_tokens = excluded.completion_tokens
+                    completion_tokens = excluded.completion_tokens,
+                    word_data = excluded.word_data
                 """,
                 (
                     entry.cache_key,
@@ -316,6 +325,7 @@ class TranslationCache:
                     now,
                     entry.prompt_tokens,
                     entry.completion_tokens,
+                    entry.word_data,
                 ),
             )
             self._inc_stat("api_calls", 1)
@@ -381,7 +391,7 @@ class TranslationCache:
                     """
                     SELECT cache_key, source_text, translated_text, source_lang,
                            target_lang, detected_lang, engine, model, hit_count,
-                           created_at, last_used_at, prompt_tokens, completion_tokens
+                           created_at, last_used_at, prompt_tokens, completion_tokens, word_data
                     FROM translations
                     WHERE source_text LIKE ? OR translated_text LIKE ?
                     ORDER BY last_used_at DESC
@@ -394,7 +404,7 @@ class TranslationCache:
                     """
                     SELECT cache_key, source_text, translated_text, source_lang,
                            target_lang, detected_lang, engine, model, hit_count,
-                           created_at, last_used_at, prompt_tokens, completion_tokens
+                           created_at, last_used_at, prompt_tokens, completion_tokens, word_data
                     FROM translations
                     ORDER BY last_used_at DESC
                     LIMIT ?
