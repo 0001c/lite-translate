@@ -2,6 +2,30 @@
 
 超轻量级 Windows 后台常驻划词 / 截图翻译工具（基于 Python 3.12 标准库 + 原生 Win32 API），零重型框架依赖，待机 CPU 占用约 **0%**、内存极简。
 
+## 界面预览
+
+### 单词词典模式与独立例句区（支持单句朗读）
+
+| 亮色模式 | 暗色模式 |
+| :---: | :---: |
+| ![单词模式-亮色](research/assets/liquid-glass-ui/popup_light_word.png) | ![单词模式-暗色](research/assets/liquid-glass-ui/popup_dark_word.png) |
+
+### 句段翻译与缓存命中
+
+| 暗色模式 | 亮色模式 |
+| :---: | :---: |
+| ![句段翻译-暗色](research/assets/liquid-glass-ui/popup_dark_result.png) | ![句段翻译-亮色](research/assets/liquid-glass-ui/popup_light_result.png) |
+
+### 快速输入与设置面板
+
+| 快速输入栏 (`Alt + I`) | AI 翻译配置与方案管理 |
+| :---: | :---: |
+| ![快速输入](research/assets/liquid-glass-ui/quick_input_dark.png) | ![AI 翻译配置](research/assets/liquid-glass-ui/settings_dark_ai.png) |
+
+| 常规与快捷键设置 | 朗读 (TTS) 与截图 OCR |
+| :---: | :---: |
+| ![常规设置](research/assets/liquid-glass-ui/settings_light_general.png) | ![朗读与OCR](research/assets/liquid-glass-ui/settings_light_tts.png) |
+
 ## 核心特性
 
 - **极简资源占用**：系统托盘、全局快捷键、双击 `Ctrl+C` 监听均采用纯 `ctypes` Win32 事件驱动（零轮询），截图模块按需懒加载，关闭窗口自动回收工作集内存。
